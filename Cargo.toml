@@ -1,0 +1,57 @@
+[package]
+name = "xu-code"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "A terminal coding agent with a streaming UI, local sessions and a JSONL host protocol"
+repository = "https://github.com/izenloading/Xu"
+readme = "README.md"
+publish = false
+include = [
+    "/Cargo.toml", "/Cargo.lock", "/rustfmt.toml", "/src/**/*.rs", "/src/catalog.json",
+    "/tests/**/*.rs", "/examples/rpc_client.py", "/scripts/*.py", "/scripts/*.mjs",
+    "/README.md", "/README.zh-CN.md", "/LICENSE.md", "/NOTICE.md",
+    "/CHANGELOG.md", "/CONTRIBUTING.md", "/SECURITY.md",
+    "/assets/brand/xu.svg", "/assets/brand/xu-dark.svg",
+    "/assets/brand/xu-mark.svg", "/assets/brand/xu-mark-dark.svg", "/assets/brand/xu-avatar.png",
+    "/docs/guide.zh-CN.md", "/docs/providers.md", "/docs/rpc.md",
+]
+
+[[bin]]
+name = "xu"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+crc32fast = "1"
+globset = "0.4"
+ignore = "0.4"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+regex = "1"
+similar = "2"
+unicode-normalization = "0.1"
+clap = { version = "4.2.7", features = ["derive"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
+getrandom = "0.3.3"
+httpdate = "1"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+ring = "0.17.14"
+rustix = { version = "1.1.2", features = ["fs", "process", "termios"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.8"
+tempfile = "3.12.0"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "macros", "time", "signal", "sync", "process", "io-util", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+unicode-segmentation = "1.12"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "test-util"] }
+
+[profile.release]
+strip = "symbols"

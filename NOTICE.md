@@ -1,6 +1,16 @@
+# Xu
+
+Maintained by izenloading. The original Rust implementation was developed in XaYa.
+
+## Third-party material
+
+Xu includes chat model metadata, defaults and a Rust adaptation of
+the short identifier helper from pi-ai and pi-coding-agent 1.10.0
+(https://github.com/earendil-works/pi).
+
 MIT License
 
-Copyright (c) 2026 Zenloading
+Copyright (c) 2026 Earendil Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
