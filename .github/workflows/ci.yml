@@ -4,8 +4,14 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 
+# New commits can supersede PR checks. Let a tag finish publishing its assets.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   checks:
+    name: checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -13,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
@@ -34,18 +40,94 @@ jobs:
           ./xu --version
           python3 -I -B scripts/smoke.py ./xu
           python3 -I -B examples/rpc_client.py --binary ./xu
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xu-code-${{ runner.os }}-${{ runner.arch }}
           path: dist/xu-code-*.tar.gz*
           if-no-files-found: error
   minimum-rust:
+    name: minimum-rust
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.88.0 --profile minimal
       - run: cargo +1.88.0 test --locked --all-targets
       - run: cargo +1.88.0 package --locked
+      - name: Prepare the source archive and release notes
+        id: source
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "xu-code") | .version')"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The tag must match Cargo.toml (v$version)"
+            exit 1
+          fi
+          if [[ -n "$(git ls-files -- docs/tutorial/)" ]]; then
+            echo "::error::Private tutorials must not be tracked"
+            exit 1
+          fi
+          mkdir -p dist
+          archive="xu-code-$version-source.tar.gz"
+          git archive --prefix="xu-code-$version/" --format=tar.gz -o "dist/$archive" HEAD
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          awk -v heading="## $version" '/^## / { found = ($0 == heading); next } found' \
+            CHANGELOG.md > dist/notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.source.outcome == 'success'
+        with:
+          name: xu-code-source
+          path: |
+            dist/xu-code-*-source.tar.gz*
+            dist/notes.md
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.event.created && startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, minimum-rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # Create the release and attach the verified archives.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: xu-code-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish the tested archives
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          assets=()
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu source; do
+            archive="xu-code-$version-$target.tar.gz"
+            sha256sum "$archive" | cmp - "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tag no longer points to the tested commit"
+            exit 1
+          fi
+          flags=(--verify-tag --title "Xu $GITHUB_REF_NAME")
+          if [[ "${version%%+*}" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          if [[ -s notes.md ]]; then
+            flags+=(--notes-file notes.md)
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${flags[@]}" "${assets[@]}"

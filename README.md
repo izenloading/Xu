@@ -30,7 +30,9 @@ If you already have the source, run `cargo install --locked --path .` from the p
 
 ### From a binary archive
 
-If you have an archive for your OS and architecture, check the download with `shasum -a 256 -c ARCHIVE.tar.gz.sha256` using the matching checksum filename. Local macOS archives are ad hoc signed and have no Apple notarization. Run these commands from the extracted directory.
+Check [GitHub Releases](https://github.com/izenloading/Xu/releases) for a build matching your system. Choose `aarch64-apple-darwin` for Apple silicon or `x86_64-unknown-linux-gnu` for x86-64 Linux with glibc. Download the `.tar.gz` and its matching `.sha256` file. If there is no matching build, use the source instructions above.
+
+Verify the download with `shasum -a 256 -c ARCHIVE.tar.gz.sha256` using the actual checksum filename. macOS archives are ad hoc signed and have no Apple notarization. Run these commands from the extracted directory.
 
 ```sh
 mkdir -p "$HOME/.local/bin"

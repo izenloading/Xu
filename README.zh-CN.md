@@ -28,7 +28,9 @@ xu --version
 
 ### 从二进制包安装
 
-如果已有与系统和处理器匹配的二进制包及同名 `.sha256` 文件，在下载目录用 `shasum -a 256 -c 文件名.tar.gz.sha256` 校验。macOS 本地包使用临时签名，未经 Apple 公证。解压后，在包内目录执行以下命令。
+在 [GitHub Releases](https://github.com/izenloading/Xu/releases) 查找适合自己系统的版本。Apple 芯片的 Mac 选 `aarch64-apple-darwin`，使用 glibc 的 x86-64 Linux 选 `x86_64-unknown-linux-gnu`。下载 `.tar.gz` 压缩包和对应的 `.sha256` 文件。如果没有匹配的版本，可以按上面的步骤从源码安装。
+
+在下载目录用 `shasum -a 256 -c 文件名.tar.gz.sha256` 校验，将文件名替换为实际名称。macOS 包使用临时签名，未经 Apple 公证。解压后，在包内目录执行以下命令。
 
 ```sh
 mkdir -p "$HOME/.local/bin"

@@ -38,7 +38,7 @@ python3 -I -B scripts/package.py
 (cd dist && shasum -a 256 -c xu-code-*.sha256)
 ```
 
-The script builds a release executable, checks the local dependency graph, collects dependency license texts, and validates every file in the archive. It remaps local build paths. For native macOS packaging it strips a temporary copy and applies an ad hoc signature. The checksum is a separate file. The CI workflow tests macOS and Linux and generates artifacts. It never publishes releases.
+The script builds a release executable, checks the local dependency graph, collects dependency license texts, and validates every file in the archive. It remaps local build paths. For native macOS packaging it strips a temporary copy and applies an ad hoc signature. The checksum is a separate file. Branch pushes and pull requests build and test macOS and Linux archives in GitHub Actions.
 
 With Zig, cargo-zigbuild and an installed target, an optional cross-build is available via `python3 -I -B scripts/package.py --target x86_64-unknown-linux-musl --zig`. Verify each archive on the matching OS before distribution. Check client registrations and licensing for the intended channels. Configure signing separately if needed. No distribution certificate or publishing credential is required for local builds.
 
@@ -53,5 +53,20 @@ archive="xu-code-$version-source.tar.gz"
 git archive --prefix="xu-code-$version/" --format=tar.gz -o "dist/$archive" HEAD
 (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
 ```
+
+## Publish a GitHub release
+
+1. Set the version in `Cargo.toml`, refresh `Cargo.lock` with `cargo check` and add a matching section to `CHANGELOG.md` (for example, `## 0.1.0-alpha.1`). Commit the reviewed changes to `main` and push them.
+2. To preview the packages, open [Test and package](https://github.com/izenloading/Xu/actions/workflows/ci.yml), choose **Run workflow** on `main` and inspect the three artifacts. Manual runs never publish.
+3. When ready to publish, tag the reviewed commit. The following example assumes `HEAD` is the intended release commit and its version is `0.1.0-alpha.1`.
+
+```sh
+git tag v0.1.0-alpha.1
+git push origin refs/tags/v0.1.0-alpha.1
+```
+
+Pushing a new `v<version>` tag starts the tests again. The tag must match Cargo's version. After the macOS, Linux and Rust 1.88 jobs pass, the workflow checks the tag and checksums and publishes the two binaries, a source archive and their three SHA-256 files to [Releases](https://github.com/izenloading/Xu/releases). It uses the matching changelog section or GitHub's generated notes. A version such as `0.1.0-alpha.1` is a pre-release. A version such as `0.1.0` is a regular release.
+
+Only the release job gets write access through GitHub's built-in token. No personal token or crates.io credentials are needed. Use a new version for changes to a published release.
 
 See [security reporting](SECURITY.md) for sensitive findings.
