@@ -18,7 +18,11 @@ pub fn mime(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn bytes(path: &Path) -> Answer<Vec<u8>> {
+/// How much of a file is examined to tell what it holds.
+const PROBE: u64 = 8192;
+
+/// A regular file of an acceptable size, and its first bytes.
+fn open(path: &Path) -> Answer<(impl std::io::Read, Vec<u8>, u64)> {
     let error = |e: std::io::Error| format!("Cannot read {}: {e}", path.display());
     let meta = path.metadata().map_err(error)?;
     if !meta.is_file() {
@@ -27,18 +31,77 @@ fn bytes(path: &Path) -> Answer<Vec<u8>> {
     if meta.len() > MAX_FILE {
         return Err(format!("{} is too large to read, use bash", path.display()));
     }
-    let mut data = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|f| f.take(MAX_FILE).read_to_end(&mut data))
-        .map_err(error)?;
-    Ok(data)
+    let mut file = std::fs::File::open(path).map_err(error)?.take(MAX_FILE);
+    let mut probe = Vec::new();
+    file.by_ref().take(PROBE).read_to_end(&mut probe).map_err(error)?;
+    Ok((file, probe, meta.len()))
+}
+
+fn image(path: &Path, rest: impl std::io::Read, probe: Vec<u8>, kind: &str) -> Answer<Block> {
+    let mut data = probe;
+    let mut rest = rest;
+    rest.read_to_end(&mut data).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    crate::images::from_file(&data, kind).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Load a picture within the default coding-agent limits, without running a shell helper.
 pub fn picture(path: &Path) -> Answer<Option<Block>> {
-    let data = bytes(path)?;
-    let Some(kind) = mime(&data) else { return Ok(None) };
-    crate::images::from_file(&data, kind).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+    let (rest, probe, _) = open(path)?;
+    let Some(kind) = mime(&probe) else { return Ok(None) };
+    image(path, rest, probe, kind).map(Some)
+}
+
+/// Up to `limit` lines from line `start`, and how many lines there are. Only this window is
+/// kept, and no more of it than `head` could show.
+fn window(
+    mut source: impl std::io::Read,
+    start: usize,
+    limit: usize,
+) -> std::io::Result<(Vec<String>, usize)> {
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut number = 1;
+    let mut size = 0;
+    let mut full = false;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut rest = &buffer[..count];
+        while !full && !rest.is_empty() {
+            let end = rest.iter().position(|b| *b == b'\n');
+            if number >= start {
+                line.extend_from_slice(&rest[..end.unwrap_or(rest.len())]);
+                if size + line.len() > MAX_BYTES + 1 {
+                    // This line can't be shown. What is left of it only counts.
+                    lines.push(String::from_utf8_lossy(&line).into_owned());
+                    full = true;
+                    break;
+                }
+            }
+            let Some(end) = end else {
+                rest = &[];
+                break;
+            };
+            if number >= start {
+                size += line.len() + 1;
+                lines.push(String::from_utf8_lossy(&line).into_owned());
+                line.clear();
+                full = lines.len() == limit;
+            }
+            number += 1;
+            rest = &rest[end + 1..];
+        }
+        number += rest.iter().filter(|b| **b == b'\n').count();
+    }
+    if !full && number >= start {
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    Ok((lines, number))
 }
 
 pub fn read(tools: &Toolbox, args: &Value) -> Answer {
@@ -47,27 +110,26 @@ pub fn read(tools: &Toolbox, args: &Value) -> Answer {
     if path.is_dir() {
         return ls(tools, args);
     }
-    if let Some(image) = picture(&path)? {
+    let (rest, probe, size) = open(&path)?;
+    if let Some(kind) = mime(&probe) {
+        let image = image(&path, rest, probe, kind)?;
         return Ok(Output {
             content: vec![Block::text(format!("Image file {name}")), image],
             error: false,
             details: Value::Null,
         });
     }
-    let data = bytes(&path)?;
-    if data.iter().take(8192).any(|b| *b == 0) {
-        return Err(format!("{name} is a binary file of {} bytes", data.len()));
+    if probe.contains(&0) {
+        return Err(format!("{name} is a binary file of {size} bytes"));
     }
-    let text = String::from_utf8_lossy(&data);
-    let lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
-    let total = lines.len();
     let start = count(args, "offset")?.unwrap_or(1).max(1);
+    let asked = count(args, "limit")?.unwrap_or(usize::MAX).max(1);
+    let (lines, total) = window(probe.chain(rest), start, asked.min(MAX_LINES))
+        .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if start > total {
         return Err(format!("offset {start} is past the end of the file ({total} lines)"));
     }
-    let asked = count(args, "limit")?.unwrap_or(usize::MAX).max(1);
-    let wanted = &lines[start - 1..total.min((start - 1).saturating_add(asked.min(MAX_LINES)))];
-    let (mut text, shown) = head(wanted);
+    let (mut text, shown) = head(&lines);
     if shown == 0 {
         return Err(format!(
             "line {start} is longer than {MAX_BYTES} bytes, use bash: sed -n '{start}p' {name} | \
@@ -147,5 +209,50 @@ mod tests {
         assert!(matches!(&output.content[1], Block::Image { mime, .. } if mime == "image/png"));
         assert!(read(&tools, &json!({"path":"broken.png"})).is_err());
         assert!(read(&tools, &json!({"path":"b.bin"})).is_err());
+    }
+
+    #[test]
+    fn windows_match_splitting_the_whole_file() {
+        // Returns short reads, so that lines and characters cross them.
+        struct Slow<'a>(&'a [u8], usize);
+        impl std::io::Read for Slow<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(self.1).min(buffer.len());
+                buffer[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let long = "x".repeat(MAX_BYTES);
+        let mut bad = b"ok\n\xe5\xba\nabc\xff".to_vec();
+        bad.extend(b"\xff".repeat(MAX_BYTES / 2));
+        bad.extend(b"\nend");
+        let files: Vec<Vec<u8>> = vec![
+            vec![],
+            b"\n".to_vec(),
+            b"one".to_vec(),
+            "序\r\n苹果\n\n尾".into(),
+            format!("a\n{long}\nb\n").into(),
+            format!("{}\nb", &long[1..]).into(),
+            format!("{}\nb\n{long}{long}\nc", &long[4..]).into(),
+            "line of text\n".repeat(9000).into(),
+            "\n".repeat(70_000).into(),
+            bad,
+        ];
+        for data in &files {
+            let text = String::from_utf8_lossy(data);
+            let all: Vec<String> = text.split('\n').map(str::to_owned).collect();
+            for start in [1, 2, 3, 4, 2500, all.len(), all.len() + 1] {
+                for limit in [1, 2, 3, MAX_LINES] {
+                    for step in [7, 1 << 20] {
+                        let (lines, total) = window(Slow(data, step), start, limit).unwrap();
+                        assert_eq!(total, all.len());
+                        let from = (start - 1).min(total);
+                        let wanted = &all[from..total.min(from + limit)];
+                        assert_eq!(head(&lines), head(wanted), "{start} {limit}");
+                    }
+                }
+            }
+        }
     }
 }
