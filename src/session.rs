@@ -413,21 +413,28 @@ impl Session {
 
     /// User messages of the whole tree, in the order they were sent.
     pub fn tree(&self) -> Vec<Node> {
-        let current: Vec<&str> = self.current().iter().map(|e| e.id.as_str()).collect();
+        let place = |id: &Option<String>| id.as_ref().and_then(|id| self.index.get(id)).copied();
+        let mut current = vec![false; self.entries.len()];
+        let mut at = place(&self.leaf);
+        while let Some(i) = at.filter(|i| !current[*i]) {
+            current[i] = true;
+            at = place(&self.entries[i].parent);
+        }
+        // User messages from the root through each entry. Parents always come first.
+        let mut through: Vec<usize> = Vec::with_capacity(self.entries.len());
         let mut nodes = Vec::new();
-        for entry in &self.entries {
+        for (i, entry) in self.entries.iter().enumerate() {
+            let depth = place(&entry.parent).and_then(|p| through.get(p)).copied().unwrap_or(0);
             if let Kind::Message { message: Message::User { content } } = &entry.kind {
-                let depth = self
-                    .branch(entry.parent.as_deref())
-                    .iter()
-                    .filter(|e| matches!(&e.kind, Kind::Message { message: Message::User { .. } }))
-                    .count();
                 nodes.push(Node {
                     entry: entry.id.clone(),
                     depth,
-                    current: current.contains(&entry.id.as_str()),
+                    current: current[i],
                     text: text_of(content),
                 });
+                through.push(depth + 1);
+            } else {
+                through.push(depth);
             }
         }
         nodes
@@ -576,6 +583,17 @@ fn parse(data: &[u8]) -> Option<(Header, Vec<Entry>)> {
 
 /// Saved sessions, newest first. `cwd` limits them to one workspace.
 pub fn list(home: &Path, cwd: Option<&Path>) -> Vec<Listed> {
+    scan(home, cwd, "")
+}
+
+/// Whether the first line names a session that cannot have this prefix. Anything unusual is left
+/// to the complete check.
+fn other_session(data: &[u8], prefix: &str) -> bool {
+    let line = data.split(|b| *b == b'\n').next().unwrap_or_default();
+    serde_json::from_slice::<Header>(line).is_ok_and(|header| !header.id.starts_with(prefix))
+}
+
+fn scan(home: &Path, cwd: Option<&Path>, prefix: &str) -> Vec<Listed> {
     let dirs = match cwd {
         Some(cwd) => vec![folder(home, cwd)],
         None => std::fs::read_dir(home.join("code-sessions"))
@@ -597,8 +615,16 @@ pub fn list(home: &Path, cwd: Option<&Path>) -> Vec<Listed> {
         let mut data = Vec::new();
         if !file.metadata().is_ok_and(|m| {
             m.is_file() && m.nlink() == 1 && m.uid() == rustix::process::getuid().as_raw()
-        }) || file.read_to_end(&mut data).is_err()
+        }) {
+            continue;
+        }
+        if !prefix.is_empty()
+            && ((&mut file).take(4096).read_to_end(&mut data).is_err()
+                || other_session(&data, prefix))
         {
+            continue;
+        }
+        if file.read_to_end(&mut data).is_err() {
             continue;
         }
         let Some((header, entries)) = parse(complete_records(&data)) else {
@@ -635,7 +661,7 @@ pub fn locate(home: &Path, name: &str) -> Outcome<PathBuf> {
     if path.extension().is_some_and(|ext| ext == "jsonl") {
         return Ok(path.into());
     }
-    let hits: Vec<_> = list(home, None)
+    let hits: Vec<_> = scan(home, None, name)
         .into_iter()
         .filter(|s| !name.is_empty() && s.id.starts_with(name))
         .collect();
@@ -840,5 +866,55 @@ mod tests {
         let copy = Session::import(home.path(), Path::new("/else"), &out).unwrap();
         assert_eq!(texts(&copy), texts(&session));
         assert_ne!(copy.header.id, session.header.id);
+    }
+
+    #[test]
+    fn tree_matches_a_walk_from_every_message() {
+        let walk = |session: &Session| -> Vec<(String, usize, bool, String)> {
+            let current: Vec<_> = session.current().iter().map(|e| e.id.clone()).collect();
+            let user =
+                |e: &Entry| matches!(&e.kind, Kind::Message { message: Message::User { .. } });
+            let found = session.entries.iter().filter(|e| user(e)).map(|e| {
+                let above = session.branch(e.parent.as_deref());
+                let Kind::Message { message } = &e.kind else { unreachable!() };
+                let depth = above.iter().filter(|e| user(e)).count();
+                (e.id.clone(), depth, current.contains(&e.id), text_of(message.content()))
+            });
+            found.collect()
+        };
+        let check = |session: &Session| {
+            let tree = session.tree().into_iter().map(|n| (n.entry, n.depth, n.current, n.text));
+            assert_eq!(tree.collect::<Vec<_>>(), walk(session));
+        };
+        let home = tempfile::tempdir().unwrap();
+        let mut session = Session::create(home.path(), Path::new("/work"), None).unwrap();
+        check(&session);
+        let mut sent = Vec::new();
+        for round in 0..60 {
+            sent.push(say(&mut session, &format!("question {round}")));
+            session.append(reply(vec![Block::text("answer")])).unwrap();
+            match round % 7 {
+                // Back to the very start, to the middle, and to the message just sent.
+                2 => drop(session.rewind(&sent[0]).unwrap()),
+                4 => drop(session.rewind(&sent[round / 2]).unwrap()),
+                5 => drop(session.rewind(&sent[round]).unwrap()),
+                6 => {
+                    let keep = session.leaf.clone();
+                    let usage = Usage::default();
+                    let summary = "s".into();
+                    let kind =
+                        Kind::Compaction { summary, keep, tokens_before: 1, usage, cost: None };
+                    session.append(kind).unwrap();
+                },
+                _ => (),
+            }
+            check(&session);
+        }
+        let (copy, _) = session.fork(home.path(), Some(&sent[40])).unwrap();
+        check(&copy);
+        let path = session.path.clone();
+        drop(session);
+        check(&Session::open(home.path(), Path::new("/work"), &path).unwrap());
+        check(&Session::import(home.path(), Path::new("/work"), &path).unwrap());
     }
 }
