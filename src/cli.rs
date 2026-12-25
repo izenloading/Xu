@@ -217,23 +217,32 @@ pub async fn start(args: Args) -> Outcome<Status> {
         line(&path.display().to_string())?;
         return Ok(Status::Completed);
     }
-    if let Some(name) = args.name {
-        session.note(Kind::Name { name })?;
-    }
-
     let piped = !io::stdin().is_terminal();
     let mode = args.mode.or((args.print || piped).then_some(Mode::Text));
     let (mut text, images) = include(&args.message, &cwd)?;
     if matches!(mode, Some(Mode::Text | Mode::Json)) && piped {
-        let mut input = String::new();
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let mut input = Vec::new();
         io::stdin()
-            .take(16 * 1024 * 1024)
-            .read_to_string(&mut input)
-            .map_err(|_| Fault::failed("stdin is not UTF-8 text"))?;
+            .take(LIMIT as u64 + 1)
+            .read_to_end(&mut input)
+            .map_err(|e| Fault::failed(format!("cannot read stdin: {e}")))?;
+        // Checked before decoding, because the limit may fall inside of a character.
+        if input.len() > LIMIT {
+            return Err(Fault::failed(
+                "stdin is larger than 16 MiB and nothing was sent. Split the input, or save it to \
+                 a file and name the file in the task",
+            ));
+        }
+        let input =
+            String::from_utf8(input).map_err(|_| Fault::failed("stdin is not UTF-8 text"))?;
         text = format!("{}\n\n{text}", input.trim_end()).trim().to_owned();
     }
     if matches!(mode, Some(Mode::Text | Mode::Json)) && text.is_empty() {
         return Err(Fault::failed("no task, pass it as an argument or on stdin"));
+    }
+    if let Some(name) = args.name {
+        session.note(Kind::Name { name })?;
     }
     if mode.is_none() && !(io::stderr().is_terminal() && crate::tui::supported()) {
         return Err(Fault::failed("no terminal, use --print or --mode json"));

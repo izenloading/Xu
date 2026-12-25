@@ -2577,3 +2577,49 @@ async fn summaries_are_priced_and_unknown_prices_are_marked() {
     near(&state["cost"], 4.0);
     assert_eq!(state["cost_incomplete"], true);
 }
+
+#[tokio::test]
+async fn piped_input_over_the_limit_is_refused_before_anything_is_sent() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let place = Place::new();
+    let server = Server::start(100_000, vec![]).await;
+    let run = async |args: &[&str], input: Vec<u8>| {
+        let mut child = place.command(&server, args).stdin(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+        tokio::time::timeout(Duration::from_secs(40), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut split = vec![b'a'; LIMIT - 1];
+    split.extend("序".as_bytes());
+    for (args, input) in [
+        (vec!["-p", "review", "--name", "x"], vec![b'a'; LIMIT + 1]),
+        (vec!["--mode", "json"], vec![b'a'; LIMIT + 64]),
+        (vec!["-p"], split),
+    ] {
+        let output = run(&args, input).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("16 MiB"));
+    }
+    assert!(server.requests().is_empty());
+    let sessions = place.dir.path().join("home/code-sessions");
+    let saved = std::fs::read_dir(sessions).into_iter().flatten().flatten();
+    assert_eq!(saved.flat_map(|d| std::fs::read_dir(d.path()).unwrap()).count(), 0);
+
+    let mut full = vec![b'a'; LIMIT - 3];
+    full.extend("序".as_bytes());
+    assert!(run(&["--no-session", "-p", "review"], full).await.status.success());
+    let sent = server.requests()[0]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent.len() == LIMIT + "\n\nreview".len() && sent.ends_with("a序\n\nreview"));
+    assert!(run(&["--no-session", "-p", "review"], vec![]).await.status.success());
+    assert_eq!(run(&["-p"], b"\xff".to_vec()).await.status.code(), Some(1));
+    assert_eq!(server.requests().len(), 2);
+}
