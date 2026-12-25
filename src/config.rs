@@ -895,6 +895,11 @@ impl Registry {
         Ok(registry)
     }
 
+    /// Clones share connections and the loaded certificates.
+    pub fn http(&self) -> reqwest::Client {
+        self.http.clone()
+    }
+
     fn protect_config(
         secrets: &Secrets,
         settings: &Settings,

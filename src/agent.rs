@@ -263,6 +263,8 @@ impl Agent {
     pub async fn new(setup: Setup, events: mpsc::UnboundedSender<Event>) -> Outcome<Self> {
         let settings = &setup.registry.settings;
         let secrets = setup.registry.secrets.clone();
+        // Reading the system certificates takes a while, so the process does it once.
+        let http = setup.registry.http();
         let (servers, problems) = Servers::start(&settings.mcp, &setup.cwd, &secrets).await;
         for text in problems {
             let _ = events.send(Event::Notice { text });
@@ -290,7 +292,7 @@ impl Agent {
             max_turns: setup.max_turns,
             check: setup.check,
             allowed: BTreeSet::new(),
-            http: provider::client()?,
+            http,
             events,
             system: String::new(),
             forget: None,
