@@ -2385,3 +2385,122 @@ async fn limits_failures_and_eof_return_what_was_not_delivered() {
     assert_eq!(done["status"], "cancelled");
     assert_eq!(done["undelivered"]["steering"], json!(["QUEUED"]));
 }
+
+fn finish(text: &str, reason: &str) -> Reply {
+    let delta = if text.is_empty() { json!({}) } else { json!({"content":text}) };
+    Reply::Raw(vec![
+        json!({"choices":[{"index":0,"delta":delta}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":reason}],
+            "usage":{"prompt_tokens":101,"completion_tokens":8}}),
+    ])
+}
+
+fn summary_requests(server: &Server) -> usize {
+    server.requests().iter().filter(|request| request["tools"].is_null()).count()
+}
+
+#[tokio::test]
+async fn incomplete_summaries_never_replace_the_conversation() {
+    let long = "word ".repeat(3000);
+    let call = || {
+        Reply::Raw(vec![
+            json!({"choices":[{"delta":{"content":"CUT","tool_calls":[{"index":0,"id":"x",
+                "function":{"name":"ls","arguments":"{}"}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ])
+    };
+    for bad in
+        [finish("CUT", "length"), finish("CUT", "content_filter"), finish("", "stop"), call()]
+    {
+        let place = Place::new();
+        let script = vec![
+            Reply::Say("one", vec![]),
+            Reply::Say("two", vec![]),
+            bad,
+            Reply::Say("three", vec![]),
+            Reply::Say("GOOD", vec![]),
+            Reply::Say("four", vec![]),
+        ];
+        let server = Server::start(100_000, script).await;
+        let mut app = rpc(&place, &server);
+        app.until("ready").await;
+        for message in [format!("KEEP_RULE {long}"), long.clone()] {
+            app.send(json!({"type":"prompt","message":message})).await;
+            app.until("prompt_finished").await;
+        }
+        let refused = reply_to(&mut app, json!({"type":"compact"})).await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["error"].as_str().unwrap().contains("Nothing was changed"));
+        reply_to(&mut app, json!({"type":"quit"})).await;
+        app.child.wait().await.unwrap();
+        // The same history is used after a restart, and a later summary still works.
+        let mut app = start_rpc(&mut place.command(&server, &["-c"]));
+        app.until("ready").await;
+        app.send(json!({"type":"prompt","message":"next"})).await;
+        app.until("prompt_finished").await;
+        let sent = server.requests()[3]["messages"].to_string();
+        assert!(sent.contains("KEEP_RULE") && !sent.contains("CUT"));
+        app.send(json!({"type":"prompt","message":"unused"})).await;
+        app.until("prompt_finished").await;
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_automatic_summary_is_tried_once_per_task() {
+    let place = Place::new();
+    place.settings(&json!({"compaction":{"keep_recent_tokens":40}}));
+    // The reported usage keeps every request above the threshold.
+    let full = |text: &str, calls: &[(&str, Value)]| {
+        let mut events = chunks(text, calls, 1);
+        events.last_mut().unwrap()["usage"]["prompt_tokens"] = 8000.into();
+        Reply::Raw(events)
+    };
+    let ls = || full("", &[("ls", json!({}))]);
+    let server = Server::start(
+        10_000,
+        vec![
+            full("one", &[]),
+            finish("CUT", "length"),
+            ls(),
+            ls(),
+            full("two", &[]),
+            Reply::Say("GOOD", vec![]),
+            Reply::Say("three", vec![]),
+        ],
+    )
+    .await;
+    let mut app = rpc(&place, &server);
+    app.until("ready").await;
+    app.send(json!({"type":"prompt","message":format!("KEEP_RULE {}", "a ".repeat(300))})).await;
+    app.until("prompt_finished").await;
+    app.send(json!({"type":"prompt","message":"go"})).await;
+    assert_eq!(app.until("prompt_finished").await["status"], "completed");
+    assert_eq!((summary_requests(&server), server.requests().len()), (1, 5));
+    assert!(server.requests()[4]["messages"].to_string().contains("KEEP_RULE"));
+    // The next task may try again.
+    app.send(json!({"type":"prompt","message":"more"})).await;
+    app.until("prompt_finished").await;
+    assert_eq!(summary_requests(&server), 2);
+    assert!(server.requests()[6]["messages"].to_string().contains("GOOD"));
+
+    // After an overflow there is no usable context, so the task fails without looping.
+    let place = Place::new();
+    place.settings(&json!({"compaction":{"keep_recent_tokens":40}}));
+    let server = Server::start(
+        100_000,
+        vec![
+            Reply::Say("one", vec![]),
+            Reply::Status(413, r#"{"error":{"message":"prompt is too long"}}"#),
+            finish("CUT", "length"),
+        ],
+    )
+    .await;
+    let mut app = rpc(&place, &server);
+    app.until("ready").await;
+    app.send(json!({"type":"prompt","message":"word ".repeat(300)})).await;
+    app.until("prompt_finished").await;
+    app.send(json!({"type":"prompt","message":"go"})).await;
+    let done = app.until("prompt_finished").await;
+    assert_eq!((&done["status"], server.requests().len()), (&json!("failed"), 3));
+    assert!(done["error"].as_str().unwrap().contains("output limit"));
+}

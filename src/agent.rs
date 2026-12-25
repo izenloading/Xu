@@ -247,6 +247,8 @@ pub struct Agent {
     system: String,
     /// The server refused earlier reasoning under this prefix.
     forget: Option<String>,
+    /// An automatic summary was rejected. Trying again for every reply would only cost more.
+    summary_failed: bool,
 }
 
 enum Ready {
@@ -289,6 +291,7 @@ impl Agent {
             events,
             system: String::new(),
             forget: None,
+            summary_failed: false,
         };
         agent.refresh();
         agent.record_settings()?;
@@ -505,6 +508,7 @@ impl Agent {
     pub async fn prompt(&mut self, content: Vec<Block>) -> Status {
         let cancel = self.control.begin();
         self.emit(Event::PromptStarted);
+        self.summary_failed = false;
         let at = self.session.position();
         let mut requests = 0;
         let mut result = self.drive(content, &cancel, &mut requests).await;
@@ -662,7 +666,7 @@ impl Agent {
         let settings = self.registry.settings.compaction;
         let mut context = self.session.context();
         let limit = self.model.context_window.saturating_sub(self.reserve());
-        if settings.enabled && self.measure(&context) > limit {
+        if settings.enabled && !self.summary_failed && self.measure(&context) > limit {
             match self.compact_context("threshold", "", cancel).await {
                 Ok(_) => context = self.session.context(),
                 Err(Fault::Aborted) => return Err(Fault::Aborted),
@@ -797,6 +801,7 @@ impl Agent {
         let at = compact::cut(&context, keep.min(window / 4))
             .ok_or_else(|| Fault::failed("There is nothing to compact yet."))?;
         self.emit(Event::CompactionStarted { reason });
+        self.summary_failed = true;
         let output = (self.reserve() * 4 / 5).max(1024).min(self.model.max_output);
         let room = window.saturating_sub(output + window / 10 + 2000).max(1000);
         let job = compact::job(&context, at, instructions, room);
@@ -833,8 +838,23 @@ impl Agent {
             }
         };
         let text = reply.text();
-        if text.trim().is_empty() || reply.stop == StopReason::Refusal {
-            return Err(Fault::failed("The model returned no summary. Nothing was changed."));
+        // Later requests see only the summary, so anything but a complete one is refused.
+        let problem = match reply.stop {
+            _ if reply.calls().next().is_some() => Some("contained a tool call"),
+            StopReason::Length => Some("reached the output limit"),
+            StopReason::Refusal => Some("was refused by the model"),
+            StopReason::End if text.trim().is_empty() => Some("was empty"),
+            StopReason::End => None,
+            _ => Some("ended unexpectedly"),
+        };
+        if let Some(problem) = problem {
+            let usage = reply.usage;
+            return Err(Fault::failed(format!(
+                "The summary {problem}. Nothing was changed. This attempt used {} input and {} \
+                 output tokens that the session totals leave out.",
+                usage.input + usage.cache_read + usage.cache_write,
+                usage.output
+            )));
         }
         let summary = format!("{}{}", text.trim(), job.files);
         self.session.append(Kind::Compaction {
@@ -845,6 +865,7 @@ impl Agent {
             cost: reply.cost,
         })?;
         self.forget = None;
+        self.summary_failed = false;
         self.emit(Event::CompactionFinished {
             tokens_before: before,
             summary,
