@@ -1,8 +1,10 @@
-//! Replacements are matched exactly first, then with typographic differences ignored.
+//! Replacements are matched exactly first, then with typographic differences ignored. Either way
+//! only the matched bytes change.
 
 use serde_json::Value;
 use similar::TextDiff;
 use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{Answer, need};
 
@@ -49,10 +51,9 @@ fn edits(args: &Value) -> Answer<Vec<Edit>> {
     if edits.is_empty() { Err("edits must not be empty".into()) } else { Ok(edits) }
 }
 
-/// One line as it compares when typography is ignored.
-fn plain(line: &str) -> String {
-    let text: String = line
-        .nfkc()
+/// Text as it compares when typography is ignored.
+fn fold(text: &str) -> String {
+    text.nfkc()
         .map(|c| match c {
             '\u{2018}'..='\u{201B}' => '\'',
             '\u{201C}'..='\u{201F}' => '"',
@@ -60,98 +61,171 @@ fn plain(line: &str) -> String {
             '\u{A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
             c => c,
         })
-        .collect();
-    text.trim_end().to_owned()
+        .collect()
 }
 
-fn plain_text(text: &str) -> String {
-    text.split('\n').map(plain).collect::<Vec<_>>().join("\n")
+/// Start of every occurrence, including ones that overlap.
+fn hits<'a>(text: &'a str, wanted: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let step = wanted.chars().next().map_or(1, char::len_utf8);
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = from + text.get(from..)?.find(wanted)?;
+        from = at + step;
+        Some(at)
+    })
 }
 
-fn locate(
-    content: &str,
-    edits: &[Edit],
-    name: &str,
-    fuzzy: bool,
-) -> Answer<Vec<(usize, usize, usize)>> {
+/// A copy to search in, without typography or space at the end of lines. Every match is mapped
+/// back, so that nothing outside of it is rewritten.
+struct Folded<'a> {
+    content: &'a str,
+    simple: String,
+    /// Start of each line in `content` and in `simple`.
+    starts: Vec<(usize, usize)>,
+}
+
+impl<'a> Folded<'a> {
+    fn new(content: &'a str) -> Self {
+        let mut simple = String::with_capacity(content.len());
+        let mut starts = Vec::new();
+        let mut from = 0;
+        for line in content.split('\n') {
+            if from > 0 {
+                simple.push('\n');
+            }
+            starts.push((from, simple.len()));
+            simple.push_str(fold(line).trim_end());
+            from += line.len() + 1;
+        }
+        Self { content, simple, starts }
+    }
+
+    /// Up to two matches as (start, end, whether they include the space that ends the line).
+    fn find(&self, old: &str) -> Vec<(usize, usize, bool)> {
+        let (mut full, last) = match old.rsplit_once('\n') {
+            Some((head, last)) => (Folded::new(head).simple + "\n", last),
+            None => (String::new(), old),
+        };
+        full.push_str(&fold(last));
+        let mut found: Vec<_> =
+            hits(&self.simple, &full).take(2).map(|at| (at, at + full.len(), false)).collect();
+        let short = &full[..full.len() - fold(last).len() + fold(last).trim_end().len()];
+        if short.len() < full.len() && !short.is_empty() {
+            let ends = |at: &usize| matches!(self.simple.as_bytes().get(*at), None | Some(b'\n'));
+            let ending = hits(&self.simple, short).map(|at| (at, at + short.len(), true));
+            found.extend(ending.filter(|(_, end, _)| ends(end)).take(2));
+        }
+        found
+    }
+
+    /// Where a position of `simple` is in `content`, unless it is inside of a character.
+    fn original(&self, offset: usize, end: bool, spaces: bool) -> Option<usize> {
+        let n = self.starts.partition_point(|(_, start)| *start <= offset) - 1;
+        let (from, start) = self.starts[n];
+        let next = self.starts.get(n + 1);
+        let line = &self.content[from..next.map_or(self.content.len(), |(from, _)| from - 1)];
+        let width = next.map_or(self.simple.len(), |(_, start)| start - 1) - start;
+        let at = offset - start;
+        if spaces || !end && at == width {
+            // The line ending itself, which may include a carriage return.
+            return Some(from + line.strip_suffix('\r').unwrap_or(line).len());
+        }
+        if at == 0 {
+            return Some(from);
+        }
+        let parts: Vec<_> = line.grapheme_indices(true).map(|(i, g)| (i, g, fold(g))).collect();
+        if parts.iter().map(|(_, _, simple)| simple.as_str()).collect::<String>() != fold(line) {
+            return None;
+        }
+        let mut sum = 0;
+        for (i, grapheme, simple) in parts {
+            if !end && sum == at {
+                return Some(from + i);
+            }
+            sum += simple.len();
+            if end && sum == at {
+                return Some(from + i + grapheme.len());
+            }
+        }
+        None
+    }
+}
+
+struct Found {
+    start: usize,
+    end: usize,
+    edit: usize,
+    /// The matched lines end in CRLF although other lines of the file do not.
+    crlf: bool,
+}
+
+/// Find each text once, exactly if possible.
+fn locate(content: &str, edits: &[Edit], name: &str) -> Answer<Vec<Found>> {
+    let mut folded = None;
     let mut found = Vec::new();
     for (i, edit) in edits.iter().enumerate() {
-        let old = if fuzzy { plain_text(&edit.old) } else { edit.old.clone() };
         let which = if edits.len() == 1 { "the text".into() } else { format!("edits[{i}]") };
-        let hits = if old.is_empty() { 0 } else { content.matches(&old).count() };
-        match hits {
-            0 => {
+        let old = &edit.old;
+        let mut matches: Vec<_> =
+            hits(content, old).take(2).map(|at| (at, at + old.len(), false)).collect();
+        let exact = !matches.is_empty();
+        if !exact {
+            matches = folded.get_or_insert_with(|| Folded::new(content)).find(old);
+        }
+        let (mut start, mut end, spaces) = match matches[..] {
+            [] => {
                 return Err(format!(
                     "Could not find {which} in {name}. oldText must match the file exactly, \
                      including whitespace and newlines. Read the file again if it has changed."
                 ));
             },
-            1 => {
-                let start = content.find(&old).unwrap_or(0);
-                found.push((start, start + old.len(), i));
-            },
-            n => {
+            [one] => one,
+            _ => {
                 return Err(format!(
-                    "Found {n} occurrences of {which} in {name}. Add surrounding lines to make it \
-                     unique."
+                    "Found at least 2 occurrences of {which} in {name}. Add surrounding lines to \
+                     make it unique."
                 ));
             },
+        };
+        if let Some(folded) = folded.as_ref().filter(|_| !exact) {
+            let range =
+                folded.original(start, false, false).zip(folded.original(end, true, spaces));
+            (start, end) = range.ok_or_else(|| {
+                format!(
+                    "{which} starts or ends with part of a character in {name}. Copy the text \
+                     exactly or include more of the line."
+                )
+            })?;
         }
+        let lines = content[start..end].matches('\n').count();
+        let crlf = lines > 0 && lines == content[start..end].matches("\r\n").count();
+        found.push(Found { start, end, edit: i, crlf });
     }
-    found.sort_unstable();
-    if let Some(pair) = found.windows(2).find(|pair| pair[0].1 > pair[1].0) {
+    found.sort_unstable_by_key(|found| (found.start, found.end));
+    if let Some(pair) = found.windows(2).find(|pair| pair[0].end > pair[1].start) {
         return Err(format!(
             "edits[{}] and edits[{}] overlap in {name}. Merge them into one edit.",
-            pair[0].2, pair[1].2
+            pair[0].edit, pair[1].edit
         ));
     }
     Ok(found)
 }
 
-fn splice(content: &str, found: &[(usize, usize, usize)], edits: &[Edit]) -> String {
+fn splice(content: &str, found: &[Found], edits: &[Edit]) -> String {
     let mut out = String::with_capacity(content.len());
     let mut at = 0;
-    for (start, end, i) in found {
-        out.push_str(&content[at..*start]);
-        out.push_str(&edits[*i].new);
-        at = *end;
+    for one in found {
+        out.push_str(&content[at..one.start]);
+        let new = &edits[one.edit].new;
+        if one.crlf {
+            out.push_str(&new.replace('\n', "\r\n"));
+        } else {
+            out.push_str(new);
+        }
+        at = one.end;
     }
     out.push_str(&content[at..]);
     out
-}
-
-/// Match in the simplified text, then rewrite only the lines that a match touches.
-fn fuzzy(content: &str, edits: &[Edit], name: &str) -> Answer<String> {
-    let simple = plain_text(content);
-    let found = locate(&simple, edits, name, true)?;
-    let starts = |text: &str| -> Vec<usize> {
-        std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect()
-    };
-    let (from, to) = (starts(content), starts(&simple));
-    let line = |offset: usize| to.partition_point(|start| *start <= offset) - 1;
-    let end_of =
-        |starts: &[usize], n: usize, text: &str| starts.get(n + 1).copied().unwrap_or(text.len());
-    let mut out = String::with_capacity(content.len());
-    let mut at = 0;
-    let mut i = 0;
-    while i < found.len() {
-        let first = line(found[i].0);
-        let mut last = line(found[i].1 - 1);
-        let mut next = i + 1;
-        while next < found.len() && line(found[next].0) <= last {
-            last = last.max(line(found[next].1 - 1));
-            next += 1;
-        }
-        let base = to[first];
-        let group: Vec<_> =
-            found[i..next].iter().map(|(s, e, n)| (s - base, e - base, *n)).collect();
-        out.push_str(&content[at..from[first]]);
-        out.push_str(&splice(&simple[base..end_of(&to, last, &simple)], &group, edits));
-        at = end_of(&from, last, content);
-        i = next;
-    }
-    out.push_str(&content[at..]);
-    Ok(out)
 }
 
 pub(super) fn replace(before: &str, args: &Value) -> Answer<(String, usize)> {
@@ -164,11 +238,7 @@ pub(super) fn replace(before: &str, args: &Value) -> Answer<(String, usize)> {
     let crlf = body.matches("\r\n").count();
     let windows = crlf > 0 && crlf == body.matches('\n').count();
     let content = if windows { body.replace("\r\n", "\n") } else { body.to_owned() };
-    let changed = match locate(&content, &edits, name, false) {
-        Ok(found) => splice(&content, &found, &edits),
-        Err(error) if error.starts_with("Could not find") => fuzzy(&content, &edits, name)?,
-        Err(error) => return Err(error),
-    };
+    let changed = splice(&content, &locate(&content, &edits, name)?, &edits);
     if changed == content {
         return Err(format!("No changes made to {name}: the replacement is identical."));
     }
@@ -242,14 +312,68 @@ mod tests {
     }
 
     #[test]
-    fn typography_is_ignored_only_on_touched_lines() {
+    fn typography_is_ignored_only_to_find_the_text() {
         let content = "keep “this”  \nsay “hi” \nend—\n";
         let edit = json!({"oldText":"say \"hi\"\n","newText":"say \"bye\"\n"});
         assert_eq!(apply(content, edit).unwrap(), "keep “this”  \nsay \"bye\"\nend—\n");
         let edit = json!({"edits":[{"oldText":"end-","newText":"fin"},
             {"oldText":"keep \"this\"","newText":"kept"}]});
-        assert_eq!(apply(content, edit).unwrap(), "kept\nsay “hi” \nfin\n");
+        assert_eq!(apply(content, edit).unwrap(), "kept  \nsay “hi” \nfin\n");
         assert!(apply(content, json!({"oldText":"nope","newText":""})).is_err());
         assert!(apply("same", json!({"oldText":"same","newText":"same"})).is_err());
+    }
+
+    fn swap(content: &str, old: &str, new: &str) -> Answer<String> {
+        apply(content, json!({"oldText":old,"newText":new}))
+    }
+
+    #[test]
+    fn overlapping_candidates_are_ambiguous() {
+        for (content, old) in [
+            ("banana", "ana"),
+            ("\n\n\n", "\n\n"),
+            ("中中中", "中中"),
+            ("“a” “a” “a”", "\"a\" \"a\""),
+            ("“x” ＂x＂", "\"x\""),
+        ] {
+            assert!(swap(content, old, "X").unwrap_err().contains("2 occurrences"), "{content}");
+        }
+        // An exact match wins over a loose one elsewhere.
+        assert_eq!(swap("“x” \"x\"", "\"x\"", "y").unwrap(), "“x” y");
+        let both = json!({"edits":[{"oldText":"\"x\"","newText":"y"},
+            {"oldText":"z-z","newText":"w"}]});
+        assert_eq!(apply("“x” \"x\" z—z", both).unwrap(), "“x” y w");
+    }
+
+    #[test]
+    fn loose_matches_change_only_the_selected_bytes() {
+        for (content, old, new, after) in [
+            ("[\"Ａ—１\", “old”]  \n", "\"old\"", "new", "[\"Ａ—１\", new]  \n"),
+            ("ﬁ “a” ﬁ e\u{301}\n", "\"a\"", "b", "ﬁ b ﬁ e\u{301}\n"),
+            ("“苹果”，ＡＢ\t\n", "\"苹果\"", "梨", "梨，ＡＢ\t\n"),
+            ("x ﬁne —\n", "fine -", "ok", "x ok\n"),
+            ("caf\u{e9} — e\u{301}\n", "cafe\u{301} -", "tea", "tea e\u{301}\n"),
+            ("ｶﾞ “a”", "ガ \"a\"", "b", "b"),
+            // Trailing space is part of the match only if it was asked for or lies inside.
+            ("“a”  \nb  \n", "\"a\"\nb", "c", "c  \n"),
+            ("“a” \t\nb", "\"a\" ", "c", "c\nb"),
+            ("“a” b", "\"a\" ", "c ", "c b"),
+            ("a  \n“b”", "\n\"b\"", "\nc", "a  \nc"),
+            // Files with mixed line endings keep each of them.
+            ("k  \r\na “q”\r\nb\r\nc\n", "a \"q\"\nb", "a\nd", "k  \r\na\r\nd\r\nc\n"),
+            ("a “q”\r\nb\n", "\"q\"", "r", "a r\r\nb\n"),
+            ("\u{feff}“a”  \r\nb\r\n", "\"a\"", "c", "\u{feff}c  \r\nb\r\n"),
+        ] {
+            assert_eq!(swap(content, old, new).as_deref(), Ok(after), "{content:?} {old:?}");
+        }
+        assert!(swap("“foobar”", "\"foo ", "x").is_err());
+        // The match would start or end within one written character.
+        for (content, old) in [("ﬁ “a”", "i \"a\""), ("“a” ﬁ", "\"a\" f"), ("— ½", "- 1")]
+        {
+            assert!(swap(content, old, "x").unwrap_err().contains("part of a character"));
+        }
+        let overlap = json!({"edits":[{"oldText":"\"a\" b","newText":"1"},
+            {"oldText":"b","newText":"2"}]});
+        assert!(apply("“a” b", overlap).unwrap_err().contains("overlap"));
     }
 }

@@ -4,6 +4,8 @@
 
 - Keep queued `steer` and `follow_up` messages within the task they were sent to. RPC returns the ones that were not delivered in an optional `undelivered` field. Previously they could reach the next prompt, even in another session.
 - Deliver steering that arrives during a `before_finish` hook before the task ends.
+- Change only the matched bytes in an edit. Loose matching of quotes, dashes and spaces no longer normalizes the rest of the line.
+- Refuse an edit whose text occurs more than once when the occurrences overlap.
 
 ## 0.1.0-alpha.1
 
