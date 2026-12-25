@@ -97,7 +97,27 @@ pub enum Event {
         usage: Usage,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
+        /// Queued messages that never entered the conversation. They belong to this prompt only.
+        #[serde(skip_serializing_if = "Undelivered::is_empty")]
+        undelivered: Undelivered,
     },
+}
+
+/// What was queued while something ran and is handed back when it ends, in the order sent.
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct Undelivered {
+    pub steering: Vec<String>,
+    pub follow_up: Vec<String>,
+}
+
+impl Undelivered {
+    pub fn is_empty(&self) -> bool {
+        self.steering.is_empty() && self.follow_up.is_empty()
+    }
+
+    pub fn into_texts(self) -> impl Iterator<Item = String> {
+        self.steering.into_iter().chain(self.follow_up)
+    }
 }
 
 /// A normal command may fail as part of investigation. A user-supplied check
@@ -165,9 +185,13 @@ impl Control {
         self.with(|s| (s.steering.iter().cloned().collect(), s.following.iter().cloned().collect()))
     }
 
-    /// Take back everything that has not been delivered.
-    pub fn clear(&self) -> Vec<String> {
-        self.with(|s| s.steering.drain(..).chain(s.following.drain(..)).collect())
+    /// Take back everything that has not been delivered. Whoever ends an operation calls this,
+    /// so that nothing queued for it reaches the next one.
+    pub fn take_back(&self) -> Undelivered {
+        self.with(|s| Undelivered {
+            steering: s.steering.drain(..).collect(),
+            follow_up: s.following.drain(..).collect(),
+        })
     }
 
     pub fn answer(&self, id: &str, decision: Decision) -> bool {
@@ -523,7 +547,17 @@ impl Agent {
             Err(error) => (Status::Failed, Some(self.tools.secrets.hide(&error.to_string()))),
         };
         let (usage, cost) = self.session.totals_since(at);
-        self.emit(Event::PromptFinished { status, verification, error, requests, usage, cost });
+        // Nothing may be awaited between this and the return, or a late message would stay queued.
+        let undelivered = self.control.take_back();
+        self.emit(Event::PromptFinished {
+            status,
+            verification,
+            error,
+            requests,
+            usage,
+            cost,
+            undelivered,
+        });
         status
     }
 
@@ -546,12 +580,14 @@ impl Agent {
         self.accept(content)?;
         let mut blocked = 0;
         loop {
-            let steering = self.control.with(|s| std::mem::take(&mut s.steering));
-            for text in steering {
-                self.accept(self.attach(&text))?;
-            }
+            // Checked first, because a message accepted now would have no request to carry it.
             if self.max_turns.is_some_and(|max| *requests >= max) {
                 return Ok(Status::Limit);
+            }
+            // A message leaves its queue only once it is saved.
+            while let Some(text) = self.control.with(|s| s.steering.front().cloned()) {
+                self.accept(self.attach(&text))?;
+                self.control.with(|s| s.steering.pop_front());
             }
             let reply = self.ask(cancel).await?;
             *requests += 1;
@@ -592,10 +628,18 @@ impl Agent {
                 self.accept(vec![Block::text(text)])?;
                 continue;
             }
-            match self.control.with(|s| s.following.pop_front()) {
-                Some(text) => self.accept(self.attach(&text))?,
-                None => return Ok(Status::Completed),
+            // The hook may have taken a while.
+            if self.control.with(|s| !s.steering.is_empty()) {
+                continue;
             }
+            let Some(text) = self.control.with(|s| s.following.front().cloned()) else {
+                return Ok(Status::Completed);
+            };
+            if self.max_turns.is_some_and(|max| *requests >= max) {
+                return Ok(Status::Limit);
+            }
+            self.accept(self.attach(&text))?;
+            self.control.with(|s| s.following.pop_front());
         }
     }
 

@@ -114,6 +114,8 @@ struct View {
     title: String,
     status: String,
     queued: usize,
+    /// Messages that the last prompt handed back.
+    unsent: Vec<String>,
     commands: Vec<String>,
     cwd: std::path::PathBuf,
     dirty: bool,
@@ -357,8 +359,9 @@ impl View {
                 self.say(Tone::Muted, format!("已压缩上下文，压缩前约 {tokens_before} tokens"));
             },
             Event::Notice { text } => self.say(Tone::Notice, text),
-            Event::PromptFinished { status, error, .. } => {
+            Event::PromptFinished { status, error, undelivered, .. } => {
                 self.waiting.clear();
+                self.unsent.extend(undelivered.into_texts());
                 match status {
                     Status::Completed => (),
                     Status::Cancelled => self.say(Tone::Muted, "已中断"),
@@ -838,7 +841,9 @@ impl App {
         }
         self.view.busy = None;
         self.view.waiting.clear();
-        let unsent = control.clear();
+        // A prompt reports them in its last event. Other work leaves them in the queue.
+        let mut unsent = std::mem::take(&mut self.view.unsent);
+        unsent.extend(control.take_back().into_texts());
         self.view.queued = 0;
         if !unsent.is_empty() {
             // Return messages that were never delivered to the editor.

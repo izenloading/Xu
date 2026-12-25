@@ -53,6 +53,8 @@ Expect `prompt_started`, any number of model, tool, retry, notice and compaction
 
 `prompt_finished.status` is `completed`, `cancelled`, `failed`, `refused`, `cut_off` or `limit`. Each turn reports `requests`, token `usage` and optional `cost`. Usage includes stored compaction replies. The request count is for ordinary model replies and drives `--max-turns`.
 
+`steer` and `follow_up` belong to the operation that is running when they arrive. Any that did not enter the conversation before it ended are returned in the optional `undelivered` object, for example `{"steering":["use tabs"],"follow_up":[]}`. It appears in `prompt_finished`, or at the top level of the `response` to `compact` and `bash`, including error responses. It is absent when nothing is left. Each list keeps the order sent. Xu never carries these messages into a later prompt or session, so send them again if they still apply. A message queued during `--check` is returned even if the turn completes.
+
 For automated checks launch the process with a trusted `--check COMMAND`. A successful verified turn requires both `status == "completed"` and `verification == "passed"`. The other verification states are `not_requested`, `skipped`, `failed` and `cancelled`. A long-lived host must inspect each event. The final process exit code cannot describe all preceding tasks.
 
 Try the [standard-library Python client](../examples/rpc_client.py) without sending a prompt, or supply both `--model` and `--prompt` to use a configured model.

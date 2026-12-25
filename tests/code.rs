@@ -2163,3 +2163,225 @@ async fn pi_cloud_platforms_keep_scoped_settings_and_auth_headers_separate() {
     assert_eq!(req[3]["_headers"]["x-goog-api-key"], "vertex-token");
     assert!(req[3]["_headers"].get("authorization").is_none());
 }
+
+async fn exists(path: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("created in time");
+}
+
+/// Send `command` and wait for the response with the same id.
+async fn reply_to(rpc: &mut Rpc, mut command: Value) -> Value {
+    let id = json!(format!("reply-{}", command["type"]));
+    command["id"] = id.clone();
+    rpc.send(command).await;
+    loop {
+        let response = rpc.until("response").await;
+        if response["id"] == id {
+            return response;
+        }
+    }
+}
+
+/// The next task must be one ordinary request without anything queued for an earlier one.
+async fn next_task_is_clean(rpc: &mut Rpc, server: &Server) {
+    let state = reply_to(rpc, json!({"type":"get_state"})).await["data"].clone();
+    assert_eq!((&state["steering"], &state["following"]), (&json!([]), &json!([])));
+    let before = server.requests().len();
+    rpc.send(json!({"type":"prompt","message":"B_TASK"})).await;
+    let done = rpc.until("prompt_finished").await;
+    assert_eq!((&done["status"], &done["requests"]), (&json!("completed"), &json!(1)));
+    assert!(done.get("undelivered").is_none());
+    let requests = server.requests();
+    assert_eq!(requests.len(), before + 1);
+    assert!(!requests[before]["messages"].to_string().contains("QUEUED"));
+    let messages = reply_to(rpc, json!({"type":"get_messages"})).await.to_string();
+    assert!(messages.contains("B_TASK") && !messages.contains("QUEUED"));
+}
+
+#[tokio::test]
+async fn cancelled_queues_go_back_to_the_host_and_never_reach_another_task() {
+    for path in ["new_session", "open_session", "fork", "rewind", "same_session"] {
+        let place = Place::new();
+        let write = vec![("write", json!({"path":"a.txt","content":"changed"}))];
+        let server = Server::start(
+            100_000,
+            vec![Reply::Say("other", vec![]), Reply::Say("", write), Reply::Say("done", vec![])],
+        )
+        .await;
+        let mut rpc = rpc(&place, &server);
+        rpc.until("ready").await;
+        rpc.send(json!({"type":"prompt","message":"OTHER"})).await;
+        rpc.until("prompt_finished").await;
+        let state = reply_to(&mut rpc, json!({"type":"get_state"})).await;
+        let other = state["data"]["session"].clone();
+        reply_to(&mut rpc, json!({"type":"new_session"})).await;
+
+        rpc.send(json!({"type":"prompt","message":"A_TASK"})).await;
+        rpc.until("approval").await;
+        reply_to(&mut rpc, json!({"type":"steer","message":"QUEUED one"})).await;
+        reply_to(&mut rpc, json!({"type":"follow_up","message":"QUEUED three"})).await;
+        reply_to(&mut rpc, json!({"type":"steer","message":"QUEUED two"})).await;
+        rpc.send(json!({"type":"abort"})).await;
+        let done = rpc.until("prompt_finished").await;
+        assert_eq!(done["status"], "cancelled");
+        assert_eq!(
+            done["undelivered"],
+            json!({"steering":["QUEUED one","QUEUED two"],"follow_up":["QUEUED three"]}),
+        );
+        assert!(!place.work().join("a.txt").exists());
+
+        let switched = match path {
+            "same_session" => json!({"ok":true}),
+            "open_session" => {
+                reply_to(&mut rpc, json!({"type":"open_session","session":other})).await
+            },
+            "rewind" => {
+                let tree = reply_to(&mut rpc, json!({"type":"get_tree"})).await;
+                reply_to(&mut rpc, json!({"type":"rewind","entry":tree["data"][0]["entry"]})).await
+            },
+            path => reply_to(&mut rpc, json!({"type":path})).await,
+        };
+        assert_eq!(switched["ok"], true, "{path}: {switched}");
+        next_task_is_clean(&mut rpc, &server).await;
+    }
+}
+
+#[tokio::test]
+async fn messages_queued_during_the_required_check_are_returned() {
+    let place = Place::new();
+    let server = Server::start(100_000, vec![Reply::Say("done", vec![])]).await;
+    let check = ["--check", "test -e started || { touch started; sleep 1; }"];
+    let mut rpc = start_rpc(&mut place.command(&server, &check));
+    rpc.until("ready").await;
+    rpc.send(json!({"type":"prompt","message":"A_TASK"})).await;
+    exists(&place.work().join("started")).await;
+    rpc.send(json!({"type":"steer","message":"QUEUED"})).await;
+    let done = rpc.until("prompt_finished").await;
+    assert_eq!((&done["status"], &done["verification"]), (&json!("completed"), &json!("passed")));
+    assert_eq!(done["undelivered"], json!({"steering":["QUEUED"],"follow_up":[]}));
+    reply_to(&mut rpc, json!({"type":"new_session"})).await;
+    next_task_is_clean(&mut rpc, &server).await;
+}
+
+#[tokio::test]
+async fn steering_during_a_finish_hook_continues_the_same_task() {
+    let place = Place::new();
+    place.settings(&json!({"hooks":{"before_finish":[{"command":["/bin/sh","-c",
+        "test -e started || { touch started; sleep 1; }"]}]}}));
+    let server = Server::start(
+        100_000,
+        vec![
+            Reply::Say("early", vec![]),
+            Reply::Say("steered", vec![]),
+            Reply::Say("last", vec![]),
+        ],
+    )
+    .await;
+    let mut rpc = rpc(&place, &server);
+    rpc.until("ready").await;
+    rpc.send(json!({"type":"prompt","message":"A_TASK"})).await;
+    exists(&place.work().join("started")).await;
+    rpc.send(json!({"type":"follow_up","message":"QUEUED later"})).await;
+    rpc.send(json!({"type":"steer","message":"QUEUED now"})).await;
+    let done = rpc.until("prompt_finished").await;
+    assert_eq!((&done["status"], &done["requests"]), (&json!("completed"), &json!(3)));
+    assert!(done.get("undelivered").is_none());
+    let requests = server.requests();
+    let last = |n: usize| requests[n]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last(1)["content"], "QUEUED now");
+    assert_eq!(last(2)["content"], "QUEUED later");
+    assert_eq!(requests[2]["messages"].to_string().matches("QUEUED").count(), 2);
+    reply_to(&mut rpc, json!({"type":"new_session"})).await;
+    next_task_is_clean(&mut rpc, &server).await;
+}
+
+#[tokio::test]
+async fn direct_commands_and_compaction_return_their_queues() {
+    let place = Place::new();
+    let server = Server::start(
+        100_000,
+        vec![Reply::Say("one", vec![]), Reply::Say("two", vec![]), Reply::Hang],
+    )
+    .await;
+    let mut rpc = rpc(&place, &server);
+    rpc.until("ready").await;
+    rpc.send(json!({"type":"bash","command":"touch started; sleep 1"})).await;
+    exists(&place.work().join("started")).await;
+    assert_eq!(
+        reply_to(&mut rpc, json!({"type":"follow_up","message":"QUEUED shell"})).await["ok"],
+        true
+    );
+    let response = rpc.until("response").await;
+    assert_eq!((&response["ok"], &response["data"]), (&json!(true), &Value::Null));
+    assert_eq!(response["undelivered"], json!({"steering":[],"follow_up":["QUEUED shell"]}));
+
+    let long = "word ".repeat(3000);
+    for _ in 0..2 {
+        rpc.send(json!({"type":"prompt","message":long})).await;
+        assert!(rpc.until("prompt_finished").await.get("undelivered").is_none());
+    }
+    rpc.send(json!({"type":"compact","id":"compact"})).await;
+    rpc.until("compaction_started").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.requests().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("summary requested in time");
+    reply_to(&mut rpc, json!({"type":"steer","message":"QUEUED compact"})).await;
+    reply_to(&mut rpc, json!({"type":"abort"})).await;
+    let response = rpc.until("response").await;
+    assert_eq!((&response["id"], &response["ok"]), (&json!("compact"), &json!(false)));
+    assert_eq!(response["undelivered"], json!({"steering":["QUEUED compact"],"follow_up":[]}));
+    next_task_is_clean(&mut rpc, &server).await;
+}
+
+#[tokio::test]
+async fn limits_failures_and_eof_return_what_was_not_delivered() {
+    // Neither queue may enter the transcript when no request is left to carry it.
+    let shell = || Reply::Say("", vec![("bash", json!({"command":"true"}))]);
+    for (turns, steer, status) in
+        [("1", true, "limit"), ("2", false, "limit"), ("9", false, "failed")]
+    {
+        let place = Place::new();
+        let second = if status == "failed" {
+            Reply::Status(400, r#"{"error":{"message":"bad request"}}"#)
+        } else {
+            Reply::Say("answer", vec![])
+        };
+        let server = Server::start(100_000, vec![shell(), second]).await;
+        let mut rpc = start_rpc(&mut place.command(&server, &["--max-turns", turns]));
+        rpc.until("ready").await;
+        rpc.send(json!({"type":"prompt","message":"A_TASK"})).await;
+        let call = rpc.until("approval").await["id"].clone();
+        let steering = if steer { vec!["QUEUED steer"] } else { vec![] };
+        for message in &steering {
+            reply_to(&mut rpc, json!({"type":"steer","message":message})).await;
+        }
+        reply_to(&mut rpc, json!({"type":"follow_up","message":"QUEUED follow"})).await;
+        rpc.send(json!({"type":"approve","call":call})).await;
+        let done = rpc.until("prompt_finished").await;
+        assert_eq!(done["status"], status);
+        assert_eq!(done["undelivered"], json!({"steering":steering,"follow_up":["QUEUED follow"]}),);
+        let messages = reply_to(&mut rpc, json!({"type":"get_messages"})).await;
+        assert!(!messages.to_string().contains("QUEUED"));
+    }
+
+    let place = Place::new();
+    let server = Server::start(100_000, vec![shell()]).await;
+    let mut rpc = rpc(&place, &server);
+    rpc.until("ready").await;
+    rpc.send(json!({"type":"prompt","message":"A_TASK"})).await;
+    rpc.until("approval").await;
+    reply_to(&mut rpc, json!({"type":"steer","message":"QUEUED"})).await;
+    drop(rpc.child.stdin.take());
+    let done = rpc.until("prompt_finished").await;
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(done["undelivered"]["steering"], json!(["QUEUED"]));
+}

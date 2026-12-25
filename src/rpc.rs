@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::agent::{Agent, Decision, Event, Status};
+use super::agent::{Agent, Decision, Event, Status, Undelivered};
 use super::config::{Approve, Model, Thinking, ThinkingStyle};
 use super::message::{Fault, Outcome};
 use super::session::{Kind, Session, list, locate};
@@ -172,10 +172,23 @@ fn decode(line: &str) -> Result<Wrapped, (Value, String)> {
 }
 
 fn respond(send: Send<'_>, id: &Value, result: Outcome<Value>) -> Outcome<()> {
-    let value = match result {
+    respond_with(send, id, result, Undelivered::default())
+}
+
+/// Commands without a final event return their undelivered messages in the response.
+fn respond_with(
+    send: Send<'_>,
+    id: &Value,
+    result: Outcome<Value>,
+    undelivered: Undelivered,
+) -> Outcome<()> {
+    let mut value = match result {
         Ok(data) => json!({"type":"response","id":id,"ok":true,"data":data}),
         Err(error) => json!({"type":"response","id":id,"ok":false,"error":error.to_string()}),
     };
+    if !undelivered.is_empty() {
+        value["undelivered"] = json!(undelivered);
+    }
     send(&value).map_err(gone)
 }
 
@@ -237,7 +250,8 @@ pub async fn serve(
                 let mut result = Ok(0);
                 let work = async { result = agent.compact(&instructions).await };
                 let open = busy(work, &control, events, input, send).await?;
-                respond(send, &id, result.map(|n| json!({"tokens_before":n})))?;
+                let result = result.map(|n| json!({"tokens_before":n}));
+                respond_with(send, &id, result, control.take_back())?;
                 if !open {
                     return Ok(Status::Cancelled);
                 }
@@ -247,7 +261,7 @@ pub async fn serve(
                 let mut result = Ok(());
                 let work = async { result = agent.user_shell(&command, true).await };
                 let open = busy(work, &control, events, input, send).await?;
-                respond(send, &id, result.map(|()| Value::Null))?;
+                respond_with(send, &id, result.map(|()| Value::Null), control.take_back())?;
                 if !open {
                     return Ok(Status::Cancelled);
                 }

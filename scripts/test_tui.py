@@ -85,7 +85,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.proc.wait(timeout=5), 0)
         self.assertEqual(termios.tcgetattr(self.slave), self.original)
 
-    def run_approval(self, *, cancel):
+    def run_approval(self, *, cancel, queued=""):
         model = runpy.run_path(str(Path(__file__).with_name("smoke.py")))["Model"]
         server = ThreadingHTTPServer(("127.0.0.1", 0), model)
         server.history = []
@@ -111,8 +111,19 @@ class Terminal(unittest.TestCase):
             self.see("second_update")
             self.see("\x1b[?25h")
             self.assertEqual(path.read_text(), "baseline\n")
+            if queued:
+                self.send(queued + "\r")
+                self.see("排队 1")
             self.send("\x03")
-            self.see("已中断")
+            if queued:
+                self.see("未送达的内容已放回输入框")
+                # Submitting the restored text proves that it came back unchanged.
+                self.send("\r")
+                self.see("Finished.")
+                self.assertEqual(server.history[-1]["messages"][-1]["content"], queued)
+                self.assertEqual(len(server.history), 2)
+            else:
+                self.see("已中断")
         else:
             self.see("Finished.")
         self.quit()
@@ -124,6 +135,9 @@ class Terminal(unittest.TestCase):
 
     def test_cancel_revokes_a_pending_batch(self):
         self.run_approval(cancel=True)
+
+    def test_cancel_returns_queued_text_to_the_editor(self):
+        self.run_approval(cancel=True, queued="use another name")
 
     def test_code_login_is_private_and_reload_keeps_effort(self):
         self.launch("--provider", "google")

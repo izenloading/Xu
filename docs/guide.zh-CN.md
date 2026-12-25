@@ -241,6 +241,8 @@ xu --models 'openai/gpt-*:high,anthropic/claude-sonnet-*'
 | 运行中 | `steer`、`follow_up`、`approve`、`deny`、`abort` |
 | 随时 | `get_state` |
 
+`steer` 和 `follow_up` 只属于发送时正在运行的操作。结束时仍未送达的内容放在可选字段 `undelivered` 中，位于 `prompt_finished` 事件，或 `bash`、`compact` 的响应顶层。Xu 不会把它们带入之后的任务或会话，仍需要时请重新发送。
+
 查询模型和切换模型的请求示例如下。每条命令单独占一行，`get_available_models` 的响应在 `data.models` 中列出可用模型的能力和限制，省略密钥、地址与认证头。原有的 `{"type":"set_model","model":"服务商/模型"}` 写法继续可用。
 
 ```jsonl
