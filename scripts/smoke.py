@@ -12,7 +12,7 @@ import threading
 
 INPUT_TOKENS = 101
 CHECK = "/usr/bin/python3 -B check.py"
-CASES = ("repair", "control", "stale", "abort", "hook", "failed-test", "bad-session", "compact")
+CASES = ("repair", "verified", "control", "stale", "abort", "hook", "failed-test", "bad-session", "compact")
 
 
 class Model(BaseHTTPRequestHandler):
@@ -154,7 +154,7 @@ def trial(binary, case, root, server):
         return {"exit": run.returncode, "rejected_as_non_session": b"not a session" in run.stderr,
                 "bytes_before": size, "bytes_after": path.stat().st_size}
 
-    if case == "repair":
+    if case in ("repair", "verified"):
         (work / "calc.py").write_text("def add(a,b): return a-b\n")
         (work / "check.py").write_text("from calc import add\nassert add(4,2) == 6\n")
         server.steps = [
@@ -174,6 +174,8 @@ def trial(binary, case, root, server):
 
     if case == "failed-test":
         cmd.extend(["--check", "test -f missing-required-file"])
+    elif case == "verified":
+        cmd.extend(["--check", CHECK])
     run = call(cmd + ["--mode", "json", "--approve", "all", "test temporary project"])
     events = [json.loads(line) for line in run.stdout.splitlines()]
     if not events or events[-1]["type"] != "prompt_finished":
@@ -181,7 +183,8 @@ def trial(binary, case, root, server):
     tools = [e for e in events if e["type"] == "tool_finished"]
     result = {"exit": run.returncode, "finish": events[-1]["status"], "requests": len(server.history),
               "tools": [dict(name=e["tool"], error=e["error"]) for e in tools]}
-    if case == "repair":
+    if case in ("repair", "verified"):
+        result["verification"] = events[-1]["verification"]
         verify = call(["/usr/bin/python3", "-B", "-c",
                        "from calc import add; assert add(-1,3)==2; assert add(10,-5)==5"])
         result["independent_check_exit"] = verify.returncode
@@ -213,8 +216,10 @@ def timeout(signum, frame):
 
 
 def passed(case, result):
-    if case == "repair":
-        return (result["exit"] == 0 and result["independent_check_exit"] == 0
+    if case in ("repair", "verified"):
+        expected = "passed" if case == "verified" else "not_requested"
+        return (result["exit"] == 0 and result["finish"] == "completed"
+                and result["verification"] == expected and result["independent_check_exit"] == 0
                 and result["resumed_with_history"])
     if case == "control":
         return result["a"] == "proposed" and result["approvals"] == 1

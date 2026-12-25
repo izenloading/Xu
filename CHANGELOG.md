@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.1
+
+Release candidate. macOS on Apple silicon is the focus. Existing sessions and RPC v1 clients keep working.
 
 - Keep queued `steer` and `follow_up` messages within the task they were sent to. RPC returns the ones that were not delivered in an optional `undelivered` field. Previously they could reach the next prompt, even in another session.
 - Deliver steering that arrives during a `before_finish` hook before the task ends.
@@ -10,6 +12,8 @@
 - Retry a reply that announces a tool call without sending one, then fail the task. It used to count as completed and could pass `--check`.
 - Include the price of compaction in session totals. Mark totals as incomplete with `cost_incomplete`, or `≥` in the terminal, when a saved reply has no known price or usage.
 - Refuse piped input over 16 MiB instead of silently dropping the end.
+- List the branches of long sessions in linear time, start faster by loading the system certificates once, and open a session by id without parsing the others.
+- Read large text files once and keep only the requested lines in memory.
 
 ## 0.1.0-alpha.1
 
