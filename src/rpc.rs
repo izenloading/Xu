@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use super::agent::{Agent, Decision, Event, Status, Undelivered};
 use super::config::{Approve, Model, Thinking, ThinkingStyle};
 use super::message::{Fault, Outcome};
-use super::session::{Kind, Session, list, locate};
+use super::session::{Kind, Session, Totals, list, locate};
 use super::{export, prompt};
 
 /// The wire version is independent of the binary and the on-disk transcript.
@@ -111,13 +111,17 @@ fn gone(_: std::io::Error) -> Fault {
 
 pub fn state(agent: &Agent, busy: bool) -> Value {
     let (used, window) = agent.context_size();
-    let (usage, cost) = agent.total();
+    let Totals { usage, cost, cost_incomplete } = agent.total();
     let (steering, following) = agent.control.queued();
-    json!({"busy":busy,"session":agent.session.header.id,"file":agent.session.path,
+    let mut state = json!({"busy":busy,"session":agent.session.header.id,"file":agent.session.path,
         "name":agent.session.name(),"cwd":agent.tools.cwd,"model":agent.model.name(),
         "thinking":agent.thinking,"thinking_levels":agent.model.thinking_levels(),"approve":agent.approve,"context_tokens":used,
         "context_window":window,"usage":usage,"cost":cost,
-        "steering":steering,"following":following})
+        "steering":steering,"following":following});
+    if cost_incomplete {
+        state["cost_incomplete"] = true.into();
+    }
+    state
 }
 
 /// Slash commands that expand to a prompt.

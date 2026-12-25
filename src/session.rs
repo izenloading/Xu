@@ -99,6 +99,15 @@ pub struct Context {
     pub summary: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Totals {
+    pub usage: Usage,
+    /// Sum of the known prices. `None` if there are none.
+    pub cost: Option<f64>,
+    /// Some saved reply has no known price or usage, so `cost` is a lower bound.
+    pub cost_incomplete: bool,
+}
+
 #[derive(Serialize)]
 pub struct Listed {
     pub id: String,
@@ -382,9 +391,10 @@ impl Session {
     }
 
     /// Include all billable replies, even on abandoned branches or during compaction.
-    pub(crate) fn totals_since(&self, at: usize) -> (Usage, Option<f64>) {
+    pub(crate) fn totals_since(&self, at: usize) -> Totals {
         let mut usage = Usage::default();
         let mut cost = None;
+        let mut unknown = false;
         for entry in &self.entries[at..] {
             let (tokens, price) = match &entry.kind {
                 Kind::Message { message: Message::Assistant(reply) } => (&reply.usage, reply.cost),
@@ -392,11 +402,13 @@ impl Session {
                 _ => continue,
             };
             usage.add(tokens);
+            // Interrupted replies and some servers report no usage at all.
+            unknown |= price.is_none() || tokens.context() == 0;
             if let Some(price) = price {
                 *cost.get_or_insert(0.0) += price;
             }
         }
-        (usage, cost)
+        Totals { usage, cost, cost_incomplete: cost.is_some() && unknown }
     }
 
     /// User messages of the whole tree, in the order they were sent.

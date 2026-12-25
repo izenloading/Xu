@@ -15,7 +15,7 @@ use super::config::{Approve, Hook, Model, Registry, Thinking};
 use super::mcp::Servers;
 use super::message::{Assistant, Block, Fault, Message, Outcome, StopReason, Usage, text_of};
 use super::provider::{self, Delta, Request};
-use super::session::{Context, Kind, Session};
+use super::session::{Context, Kind, Session, Totals};
 use super::tools::{Output, Permit, Risk, Toolbox, shell};
 use super::{compact, prompt};
 use crate::policy::digest;
@@ -97,6 +97,9 @@ pub enum Event {
         usage: Usage,
         #[serde(skip_serializing_if = "Option::is_none")]
         cost: Option<f64>,
+        /// Some reply had no known price, so `cost` is a lower bound.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        cost_incomplete: bool,
         /// Queued messages that never entered the conversation. They belong to this prompt only.
         #[serde(skip_serializing_if = "Undelivered::is_empty")]
         undelivered: Undelivered,
@@ -500,7 +503,7 @@ impl Agent {
         compact::context_tokens(&context.messages, &self.prefix(&context.epoch), overhead)
     }
 
-    pub fn total(&self) -> (Usage, Option<f64>) {
+    pub fn total(&self) -> Totals {
         self.session.totals_since(0)
     }
 
@@ -550,7 +553,7 @@ impl Agent {
             Err(Fault::Aborted) => (Status::Cancelled, None),
             Err(error) => (Status::Failed, Some(self.tools.secrets.hide(&error.to_string()))),
         };
-        let (usage, cost) = self.session.totals_since(at);
+        let Totals { usage, cost, cost_incomplete } = self.session.totals_since(at);
         // Nothing may be awaited between this and the return, or a late message would stay queued.
         let undelivered = self.control.take_back();
         self.emit(Event::PromptFinished {
@@ -560,6 +563,7 @@ impl Agent {
             requests,
             usage,
             cost,
+            cost_incomplete,
             undelivered,
         });
         status
@@ -857,12 +861,13 @@ impl Agent {
             )));
         }
         let summary = format!("{}{}", text.trim(), job.files);
+        let cost = self.model.price(&reply.usage);
         self.session.append(Kind::Compaction {
             summary: summary.clone(),
             keep: Some(context.sources[at].clone()),
             tokens_before: before,
             usage: reply.usage,
-            cost: reply.cost,
+            cost,
         })?;
         self.forget = None;
         self.summary_failed = false;
@@ -870,7 +875,7 @@ impl Agent {
             tokens_before: before,
             summary,
             usage: reply.usage,
-            cost: reply.cost,
+            cost,
         });
         Ok(before)
     }

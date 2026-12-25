@@ -51,7 +51,9 @@ The `approval` event carries the tool call's `id`, `tool`, `arguments` and `prev
 
 Expect `prompt_started`, any number of model, tool, retry, notice and compaction events, then `prompt_finished`. Text streams as `text.delta`. Each `tool_progress` replaces the previous output tail. Use `tool_finished.error` to determine whether a call worked. A failed tool can be followed by a successful alternative.
 
-`prompt_finished.status` is `completed`, `cancelled`, `failed`, `refused`, `cut_off` or `limit`. Each turn reports `requests`, token `usage` and optional `cost`. Usage includes stored compaction replies. The request count is for ordinary model replies and drives `--max-turns`.
+`prompt_finished.status` is `completed`, `cancelled`, `failed`, `refused`, `cut_off` or `limit`. Each turn reports `requests`, token `usage` and optional `cost`. Usage includes stored compaction replies. The request count is for ordinary model replies and drives `--max-turns`. When `cost` is present and `cost_incomplete` is `true`, some saved reply had no known price or usage and the amount is a lower bound. Failed requests and rejected summaries are not saved, so neither total covers them. The initial `state` and idle `get_state` use the same fields.
+
+The result of `--check` is only in this event. Sessions do not store it, and reopening one does not show whether an earlier answer was verified. Keep the event if you need that record, and treat a turn without one as unconfirmed.
 
 `steer` and `follow_up` belong to the operation that is running when they arrive. Any that did not enter the conversation before it ended are returned in the optional `undelivered` object, for example `{"steering":["use tabs"],"follow_up":[]}`. It appears in `prompt_finished`, or at the top level of the `response` to `compact` and `bash`, including error responses. It is absent when nothing is left. Each list keeps the order sent. Xu never carries these messages into a later prompt or session, so send them again if they still apply. A message queued during `--check` is returned even if the turn completes.
 

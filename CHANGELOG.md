@@ -8,6 +8,7 @@
 - Refuse an edit whose text occurs more than once when the occurrences overlap.
 - Keep the conversation when a summary is cut off, refused, empty or contains a tool call. A rejected automatic summary is not requested again for every reply of the same task.
 - Retry a reply that announces a tool call without sending one, then fail the task. It used to count as completed and could pass `--check`.
+- Include the price of compaction in session totals. Mark totals as incomplete with `cost_incomplete`, or `≥` in the terminal, when a saved reply has no known price or usage.
 
 ## 0.1.0-alpha.1
 

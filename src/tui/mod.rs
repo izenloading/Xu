@@ -421,7 +421,9 @@ impl View {
 
     fn describe(&mut self, agent: &Agent) {
         let (used, window) = agent.context_size();
-        let (usage, cost) = agent.total();
+        let total = agent.total();
+        let usage = total.usage;
+        let mark = if total.cost_incomplete { "≥" } else { "" };
         self.title = format!(
             " Xu  {}  ·  思考 {}  ·  审批 {}",
             agent.model.name(),
@@ -434,7 +436,7 @@ impl View {
             window / 1000,
             short(usage.input + usage.cache_read + usage.cache_write),
             short(usage.output),
-            cost.map(|c| format!("  ${c:.3}")).unwrap_or_default()
+            total.cost.map(|c| format!("  {mark}${c:.3}")).unwrap_or_default()
         );
         self.commands = COMMANDS.iter().map(|(name, _)| (*name).to_owned()).collect();
         self.commands.extend(

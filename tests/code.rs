@@ -2529,3 +2529,51 @@ async fn announced_but_missing_calls_are_retried_and_never_pass_a_check() {
         assert_eq!(server.requests().len(), 4);
     }
 }
+
+#[tokio::test]
+async fn summaries_are_priced_and_unknown_prices_are_marked() {
+    let place = Place::new();
+    let long = "word ".repeat(3000);
+    let script = vec![
+        finish("one", "stop"),
+        finish("two", "stop"),
+        finish("GOOD", "stop"),
+        finish("three", "stop"),
+        Reply::Hang,
+    ];
+    let server = Server::start(100_000, script).await;
+    place.models(json!({"lab":{"baseUrl":format!("http://127.0.0.1:{}/v1", server.port),
+        "apiKey":"k","api":"openai-completions","models":[{"id":"priced","contextWindow":100_000,
+        "maxTokens":4000,"cost":{"input":1,"output":4,"cacheRead":0,"cacheWrite":0}}]}}));
+    let near = |value: &Value, replies: f64| {
+        let cost = value.as_f64().unwrap();
+        assert!((cost - replies * 0.000_133).abs() < 1e-9, "{cost}");
+    };
+    let mut app = start_rpc(&mut place.using("lab/priced", &server, &[]));
+    app.until("ready").await;
+    for _ in 0..2 {
+        app.send(json!({"type":"prompt","message":long})).await;
+        near(&app.until("prompt_finished").await["cost"], 1.0);
+    }
+    app.send(json!({"type":"compact","id":"c"})).await;
+    near(&app.until("compaction_finished").await["cost"], 1.0);
+    let state = reply_to(&mut app, json!({"type":"get_state"})).await["data"].clone();
+    assert_eq!((&state["usage"]["input"], &state["usage"]["output"]), (&json!(303), &json!(24)));
+    near(&state["cost"], 3.0);
+    assert!(state.get("cost_incomplete").is_none());
+    reply_to(&mut app, json!({"type":"quit"})).await;
+    app.child.wait().await.unwrap();
+
+    let mut app = start_rpc(&mut place.using("lab/priced", &server, &["-c"]));
+    near(&app.until("ready").await["state"]["cost"], 3.0);
+    app.send(json!({"type":"prompt","message":"go"})).await;
+    near(&app.until("prompt_finished").await["cost"], 1.0);
+    // The provider never reported what an interrupted reply used.
+    app.send(json!({"type":"prompt","message":"stop"})).await;
+    app.until("text").await;
+    app.send(json!({"type":"abort"})).await;
+    app.until("prompt_finished").await;
+    let state = reply_to(&mut app, json!({"type":"get_state"})).await["data"].clone();
+    near(&state["cost"], 4.0);
+    assert_eq!(state["cost_incomplete"], true);
+}
