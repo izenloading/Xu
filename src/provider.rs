@@ -419,10 +419,16 @@ impl Draft {
             }
         }
         let calls = content.iter().any(|b| matches!(b, Block::ToolCall { .. }));
+        if self.stop == Some(StopReason::Tools) && !calls {
+            // Something was lost. Nothing has run yet, so asking again is safe.
+            return Err(Fault::Transient {
+                message: "the model announced a tool call but sent none".into(),
+                after: None,
+            });
+        }
         let stop = match self.stop {
             // Some servers report `stop` beside complete calls.
             Some(StopReason::End) | None if calls => StopReason::Tools,
-            Some(StopReason::Tools) if !calls => StopReason::End,
             Some(stop) => stop,
             None => StopReason::End,
         };

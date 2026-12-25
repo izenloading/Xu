@@ -7,6 +7,7 @@
 - Change only the matched bytes in an edit. Loose matching of quotes, dashes and spaces no longer normalizes the rest of the line.
 - Refuse an edit whose text occurs more than once when the occurrences overlap.
 - Keep the conversation when a summary is cut off, refused, empty or contains a tool call. A rejected automatic summary is not requested again for every reply of the same task.
+- Retry a reply that announces a tool call without sending one, then fail the task. It used to count as completed and could pass `--check`.
 
 ## 0.1.0-alpha.1
 

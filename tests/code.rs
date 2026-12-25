@@ -2504,3 +2504,28 @@ async fn a_rejected_automatic_summary_is_tried_once_per_task() {
     assert_eq!((&done["status"], server.requests().len()), (&json!("failed"), 3));
     assert!(done["error"].as_str().unwrap().contains("output limit"));
 }
+
+#[tokio::test]
+async fn announced_but_missing_calls_are_retried_and_never_pass_a_check() {
+    for text in ["", "I will edit the file."] {
+        let place = Place::new();
+        place.settings(&json!({"retry":{"max":1,"base_ms":1}}));
+        let bad = || finish(text, "tool_calls");
+        let server =
+            Server::start(100_000, vec![bad(), bad(), bad(), Reply::Say("ok", vec![])]).await;
+        let mut app = start_rpc(&mut place.command(&server, &["--check", "true"]));
+        app.until("ready").await;
+        app.send(json!({"type":"prompt","message":"go"})).await;
+        let done = app.until("prompt_finished").await;
+        assert_eq!((&done["status"], &done["verification"]), (&json!("failed"), &json!("skipped")));
+        assert_eq!(server.requests().len(), 2);
+        // One such reply is recovered from.
+        app.send(json!({"type":"prompt","message":"again"})).await;
+        let done = app.until("prompt_finished").await;
+        assert_eq!(
+            (&done["status"], &done["verification"]),
+            (&json!("completed"), &json!("passed"))
+        );
+        assert_eq!(server.requests().len(), 4);
+    }
+}
